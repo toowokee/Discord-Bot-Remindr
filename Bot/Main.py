@@ -27,6 +27,7 @@ DURATION_RE = re.compile(r"^(\d+)\s*([mhd])$", re.IGNORECASE)
 UNITS = {"m": "minutes", "h": "hours", "d": "days"}
 
 MAX_REMINDERS_PER_USER = 25
+MAX_REMINDER_MESSAGE = 1024
 
 TEXT_COMMANDS = {
     ".commands": "Show the list of commands",
@@ -49,6 +50,16 @@ def parse_duration(value: str) -> timedelta | None:
             return dt - now
             
     return None
+
+
+def parse_repeat_interval(value: str) -> timedelta | None:
+    m = DURATION_RE.fullmatch(value.strip())
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2).lower()
+    if n == 0:
+        return None
+    return timedelta(**{UNITS[unit]: n})
 
 
 def utcnow() -> datetime:
@@ -214,6 +225,7 @@ class ReminderBot(discord.Client):
         @self.tree.command(description="Configure the bot for this server (admin only)")
         @app_commands.describe(fallback_channel="Channel used when a reminder DM can't be sent")
         @app_commands.default_permissions(administrator=True)
+        @app_commands.checks.has_permissions(administrator=True)
         @app_commands.guild_only()
         async def setup(
             interaction: discord.Interaction,
@@ -266,7 +278,14 @@ class ReminderBot(discord.Client):
                 )
                 return
 
-            if repeat and not parse_duration(repeat):
+            if len(message) > MAX_REMINDER_MESSAGE:
+                await interaction.response.send_message(
+                    f"Reminder message is too long (maximum {MAX_REMINDER_MESSAGE} characters).",
+                    ephemeral=True,
+                )
+                return
+
+            if repeat and not parse_repeat_interval(repeat):
                 await interaction.response.send_message(
                     "Invalid repeat interval — same format as `when` (e.g. `1d`, `12h`).",
                     ephemeral=True,
@@ -331,6 +350,13 @@ class ReminderBot(discord.Client):
             if not delta:
                 await interaction.response.send_message(
                     "Invalid time — use `<n>m`, `<n>h`, or `<n>d`.",
+                    ephemeral=True,
+                )
+                return
+
+            if len(message) > MAX_REMINDER_MESSAGE:
+                await interaction.response.send_message(
+                    f"Reminder message is too long (maximum {MAX_REMINDER_MESSAGE} characters).",
                     ephemeral=True,
                 )
                 return
@@ -414,7 +440,14 @@ class ReminderBot(discord.Client):
                     return
                 due_at = utcnow() + delta
 
-            if new_recur and not parse_duration(new_recur):
+            if message is not None and len(new_message) > MAX_REMINDER_MESSAGE:
+                await interaction.response.send_message(
+                    f"Reminder message is too long (maximum {MAX_REMINDER_MESSAGE} characters).",
+                    ephemeral=True,
+                )
+                return
+
+            if new_recur and not parse_repeat_interval(new_recur):
                 await interaction.response.send_message("Invalid repeat interval.", ephemeral=True)
                 return
 
@@ -446,19 +479,17 @@ class ReminderBot(discord.Client):
     @tasks.loop(seconds=5)
     async def _check_reminders(self) -> None:
         due_rows = database.get_due_reminders(utcnow())
-        to_deliver = []
         for row in due_rows:
+            delivered = await self._deliver(row)
+            if not delivered:
+                continue
             if row["recur"]:
-                delta = parse_duration(row["recur"])
+                delta = parse_repeat_interval(row["recur"])
                 if delta:
-                    new_due = datetime.fromisoformat(row["due_at"]).replace(tzinfo=dt_timezone.utc) + delta
+                    new_due = utcnow() + delta
                     database.reschedule_recurring(row["id"], new_due)
-                    to_deliver.append(row)
             else:
-                if database.delete_reminder(row["id"], row["user_id"]):
-                    to_deliver.append(row)
-        for row in to_deliver:
-            await self._deliver(row)
+                database.delete_reminder(row["id"], row["user_id"])
 
     @_check_reminders.before_loop
     async def _before_check(self) -> None:
@@ -468,8 +499,11 @@ class ReminderBot(discord.Client):
     async def _check_error(self, error: Exception) -> None:
         log.exception("Error in reminder loop: %s", error)
 
-    async def _deliver(self, row: dict) -> None:
+    async def _deliver(self, row: dict) -> bool:
         ping = f"<@{row['user_id']}>"
+        extra_mentions = build_target_mentions(row["targets"])
+        if extra_mentions:
+            ping += f" {extra_mentions}"
         
         embed = discord.Embed(
             title="⏰ Reminder",
@@ -489,6 +523,7 @@ class ReminderBot(discord.Client):
             log.info("Delivering reminder %d to user %d (%s)", row["id"], row["user_id"], user)
             await user.send(content=ping, embed=embed)
             log.info("Reminder %d delivered successfully", row["id"])
+            return True
         except discord.Forbidden:
             log.warning("Forbidden — user %d has DMs disabled", row["user_id"])
             if row["guild_id"]:
@@ -498,11 +533,23 @@ class ReminderBot(discord.Client):
                     if guild:
                         channel = guild.get_channel(fallback_id)
                         if channel:
-                            await channel.send(content=f"*(DM failed for <@{row['user_id']}>)* {ping}", embed=embed)
+                            try:
+                                await channel.send(
+                                    content=f"*(DM failed for <@{row['user_id']}>)* {ping}",
+                                    embed=embed,
+                                )
+                                return True
+                            except discord.HTTPException as e:
+                                log.warning(
+                                    "HTTPException delivering reminder %d to fallback channel: %s",
+                                    row["id"],
+                                    e,
+                                )
         except discord.HTTPException as e:
             log.warning("HTTPException delivering reminder %d: %s", row["id"], e)
         except Exception as e:
             log.exception("Unexpected error delivering reminder %d: %s", row["id"], e)
+        return False
 
 
 def main() -> None:
